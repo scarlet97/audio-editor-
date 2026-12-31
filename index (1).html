@@ -1,0 +1,121 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#17313b"><title>Splice</title>
+<link rel="manifest" href="manifest.json">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
+<style>
+:root{--bg:#17313b;--card:#21444f;--ink:#eef5f3;--dim:#9dbab8;--mark:#ffd23f;--tape:#8a5a44}
+*{box-sizing:border-box}body{margin:0 auto;max-width:640px;background:var(--bg);color:var(--ink);font:16px/1.4 "Barlow",system-ui,sans-serif;padding:env(safe-area-inset-top) 14px calc(150px + env(safe-area-inset-bottom))}
+h1{font-size:2rem;margin:18px 0;text-align:center}button,.btn{font:inherit;background:var(--card);color:var(--ink);border:1px solid #4a747d;border-radius:8px;padding:9px 12px;min-height:42px}
+.main{background:var(--mark);color:#17313b;border-color:var(--mark);font-weight:700}
+input[type=text],select{font:inherit;width:100%;background:transparent;color:var(--ink);border:0;border-bottom:2px solid var(--tape);padding:8px 0}select{background:var(--bg)}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0}.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.clip{border-left:6px solid var(--tape);background:var(--card);border-radius:4px;padding:2px 8px;margin:8px 0}.clip.on{border-color:var(--mark)}
+canvas{width:100%;height:140px;background:#0f252d;border-radius:6px;touch-action:none}
+label{display:block;color:var(--dim);margin-top:8px}input[type=range]{width:100%;accent-color:var(--mark)}
+small{color:var(--dim)}footer{position:fixed;bottom:0;left:0;right:0;background:#0f252d;padding:8px 14px calc(8px + env(safe-area-inset-bottom));display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+</style></head><body><div id="app"></div>
+<script>
+const SR=44100,$=s=>document.querySelector(s),uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt=s=>Math.floor(s/60)+':'+(s%60).toFixed(2).padStart(5,'0');
+let db,P=null,sel=null,head=0,ctx,src,raf,token=0,cache=null;const bufs={};
+
+function idb(store,method,arg){return new Promise((res,rej)=>{const t=db.transaction(store,method[0]=='g'?'readonly':'readwrite'),r=t.objectStore(store)[method](arg);t.oncomplete=()=>res(r.result);t.onerror=t.onabort=()=>rej(t.error)})}
+async function save(){cache=null;P.updated=Date.now();try{await idb('projects','put',P)}catch(e){alert('Could not save. Your phone may be out of storage.')}}
+
+async function home(){stop();P=null;const list=(await idb('projects','getAll')).sort((a,b)=>b.updated-a.updated);
+$('#app').innerHTML='<h1>Splice</h1><button class="main" id="new">New project</button>'+(list.length?'':'<p>No projects yet. Start one, then add your audio.</p>')+list.map(p=>`<div class="row"><button class="grow" data-open="${p.id}">${esc(p.name)} <small>${p.clips.length} clips</small></button><button data-del="${p.id}">Delete</button></div>`).join('');
+$('#new').onclick=async()=>{P={id:uid(),name:'Untitled project',clips:[],files:[]};await save();editor()};
+document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>open(list.find(p=>p.id==b.dataset.open)));
+document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{const p=list.find(p=>p.id==b.dataset.del);if(!confirm('Delete "'+p.name+'" and its audio?'))return;for(const f of p.files)await idb('files','delete',f);await idb('projects','delete',p.id);home()})}
+
+const decode=async blob=>new OfflineAudioContext(2,1,SR).decodeAudioData(await blob.arrayBuffer());
+async function open(p){$('#app').innerHTML='<p>Opening project…</p>';try{for(const f of p.files)bufs[f]=bufs[f]||await decode((await idb('files','get',f)).blob)}catch(e){alert('Some audio in this project could not be loaded.');return home()}P=p;sel=null;editor()}
+
+async function addFiles(files){const p=P;for(const file of files){try{const b=await decode(file),id=uid();await idb('files','put',{id,blob:file});bufs[id]=b;p.files.push(id);
+p.clips.push({id:uid(),file:id,name:file.name,start:0,end:b.duration,fi:0,fo:0,xf:0,curve:'smooth',vol:1})}catch(e){alert('Could not add '+file.name)}}if(P===p){await save();editor()}}
+
+const len=c=>c.end-c.start;
+const overlap=(a,b)=>b?Math.min(a.xf,len(a)/2,len(b)/2):0;
+const total=()=>P.clips.reduce((t,c,i)=>t+len(c)-overlap(c,P.clips[i+1]),0);
+const shape={linear:x=>x,smooth:x=>Math.sin(x*Math.PI/2),exponential:x=>x*x*x};
+function mix(clips){let pos=0;const parts=clips.map((c,i)=>{const n=Math.floor(len(c)*SR),inX=i?overlap(clips[i-1],c):0,outX=overlap(c,clips[i+1]),p={c,n,at:pos,fi:Math.max(c.fi,inX)*SR,fo:Math.max(c.fo,outX)*SR};pos+=n-Math.floor(outX*SR);return p});
+const size=Math.max(1,...parts.map(p=>p.at+p.n)),out=[new Float32Array(size),new Float32Array(size)];
+for(const {c,n,at,fi,fo} of parts){const b=bufs[c.file],off=Math.floor(c.start*SR),f=shape[c.curve];
+for(let ch=0;ch<2;ch++){const d=b.getChannelData(Math.min(ch,b.numberOfChannels-1)),o=out[ch];
+for(let i=0;i<n;i++){let g=c.vol;if(i<fi)g*=f(i/fi);if(n-i<fo)g*=f((n-i)/fo);o[at+i]+=(d[off+i]||0)*g}}}return out}
+
+function stop(){token++;cancelAnimationFrame(raf);if(src){try{src.stop()}catch(e){}src=null}}
+function play(clips,from=0,follow){stop();if(!clips.length)return;ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();ctx.resume();
+const whole=clips===P.clips,[l,r]=whole?(cache=cache||mix(clips)):mix(clips),b=ctx.createBuffer(2,l.length,SR);b.getChannelData(0).set(l);b.getChannelData(1).set(r);
+src=ctx.createBufferSource();src.buffer=b;src.connect(ctx.destination);from=Math.min(from,b.duration-.01);src.start(0,from);
+const t0=ctx.currentTime,my=token,c=follow&&clips[0];(function tick(){if(my!=token)return;const t=from+ctx.currentTime-t0;if(c){head=Math.min(c.end,c.start+t);draw()}const el=$('#time');if(el)el.textContent=fmt(Math.min(t,b.duration));if(whole&&$('#seek'))$('#seek').value=Math.min(t,b.duration);if(t<b.duration)raf=requestAnimationFrame(tick)})()}
+
+const cur=()=>P.clips.find(c=>c.id==sel);
+function editor(){stop();cache=null;const y=scrollY;
+$('#app').innerHTML=`<div class="row"><button id="back">Projects</button></div><input type="text" id="name" aria-label="Project name" value="${esc(P.name)}">
+<div class="row"><label class="btn main" style="margin:0;color:#17313b">Add audio<input id="add" type="file" accept="audio/*" multiple hidden></label><small>Total ${fmt(total())}. Tap a clip to edit it.</small></div>`+
+P.clips.map((c,i)=>`<div class="clip ${c.id==sel?'on':''}"><div class="row"><button class="grow" data-a="pick" data-i="${i}">${i+1}. ${esc(c.name)} <small>${fmt(len(c))}</small></button></div><div class="row"><button data-a="up" data-i="${i}" aria-label="Move up">↑</button><button data-a="down" data-i="${i}" aria-label="Move down">↓</button><button data-a="dup" data-i="${i}">Duplicate</button><button data-a="del" data-i="${i}">Remove</button></div>${c.id==sel?panel(c,i):''}</div>`).join('')+
+`<footer><div style="width:100%"><input type="range" id="seek" aria-label="Playback position" min="0" max="${total()}" step="0.01" value="0"><small id="time">0:00.00</small> <small>/ ${fmt(total())}</small></div><button id="all">Play</button><button id="stop">Pause</button><button class="main" id="exp">Export MP3</button></footer><div id="out"></div>`;
+$('#back').onclick=home;$('#name').onchange=e=>{P.name=e.target.value.trim()||'Untitled project';save()};
+$('#add').onchange=e=>addFiles([...e.target.files]);$('#all').onclick=()=>{const v=+$('#seek').value;play(P.clips,v<total()-.05?v:0)};$('#seek').oninput=e=>{stop();$('#time').textContent=fmt(+e.target.value)};$('#seek').onchange=e=>play(P.clips,+e.target.value);$('#stop').onclick=stop;$('#exp').onclick=exportMp3;
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>act(b.dataset.a,+b.dataset.i));
+if(cur())wire(cur());scrollTo(0,y)}
+
+function act(a,i){const l=P.clips,c=l[i];
+if(a=='pick'){sel=sel==c.id?null:c.id;head=c.start;return editor()}
+if(a=='up'&&i)[l[i-1],l[i]]=[c,l[i-1]];
+if(a=='down'&&i<l.length-1)[l[i+1],l[i]]=[c,l[i+1]];
+if(a=='dup')l.splice(i+1,0,{...c,id:uid()});
+if(a=='del')l.splice(i,1);
+save();editor()}
+
+const slider=(k,label,v,max,step=.1)=>`<label>${label}: <b id="v_${k}">${(+v).toFixed(1)}</b><input type="range" data-k="${k}" min="0" max="${max}" step="${step}" value="${v}"></label>`;
+function panel(c,i){return `<canvas id="wave" aria-label="Waveform"></canvas><small id="info"></small>
+<div class="row"><button id="pl" class="main">Play from marker</button><button id="ps">Play trimmed</button><button id="pp">Pause</button></div>
+<div class="row"><button id="ss">Start here</button><button id="se">End here</button><button id="sp">Split here</button><button id="rs">Reset trim</button></div>
+<div class="row">Marker <button data-n="-1">−1s</button><button data-n="-0.05">−0.05s</button><button data-n="0.05">+0.05s</button><button data-n="1">+1s</button></div>
+${slider('fi','Fade in (seconds)',c.fi,10)}${slider('fo','Fade out (seconds)',c.fo,10)}${i<P.clips.length-1?slider('xf','Crossfade into next clip (seconds)',c.xf,10):''}${slider('vol','Volume',c.vol,2)}
+<label>Fade shape<select id="curve">${Object.keys(shape).map(k=>`<option ${k==c.curve?'selected':''}>${k}</option>`).join('')}</select></label>`}
+
+let peaks={};
+function draw(){const cv=$('#wave'),c=cur();if(!cv||!c)return;const w=cv.width=cv.clientWidth*2,h=cv.height=280,g=cv.getContext('2d'),b=bufs[c.file],d=b.getChannelData(0),X=t=>t/b.duration*w;
+const key=c.file+w;if(!peaks[key]){const step=d.length/w;peaks[key]=Array.from({length:w},(_,x)=>{let m=0;for(let i=Math.floor(x*step);i<(x+1)*step;i+=8)m=Math.max(m,Math.abs(d[i]||0));return m})}
+peaks[key].forEach((p,x)=>{const t=x/w*b.duration;g.fillStyle=t>=c.start&&t<=c.end?'#9fe0d4':'#3d5a62';g.fillRect(x,h/2-p*h/2,1,Math.max(1,p*h))});
+g.strokeStyle='#ff8f6b';g.lineWidth=3;g.beginPath();g.moveTo(X(c.start),h);g.lineTo(X(c.start+Math.min(c.fi,len(c))),0);g.moveTo(X(c.end-Math.min(c.fo,len(c))),0);g.lineTo(X(c.end),h);g.stroke();
+g.fillStyle='#ffd23f';for(const t of [c.start,c.end]){g.fillRect(X(t)-3,0,6,h);g.fillRect(X(t)-16,t==c.start?0:h-32,32,32)}
+g.fillStyle='#fff';g.fillRect(X(head)-1,0,3,h);
+$('#info').textContent=`Marker ${fmt(head)}. Keeping ${fmt(c.start)} to ${fmt(c.end)}.`}
+
+function wire(c){const cv=$('#wave'),dur=bufs[c.file].duration;let drag=null;
+const time=e=>{const r=cv.getBoundingClientRect();return Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*dur};
+const move=e=>{const t=time(e);if(drag=='start')c.start=Math.min(t,c.end-.05);else if(drag=='end')c.end=Math.max(t,c.start+.05);else head=t;draw()};
+cv.onpointerdown=e=>{stop();cv.setPointerCapture(e.pointerId);const t=time(e),near=dur*24/cv.clientWidth,a=Math.abs(t-c.start),z=Math.abs(t-c.end);drag=Math.min(a,z)<near?(a<z?'start':'end'):'head';move(e)};
+cv.onpointermove=e=>drag&&move(e);
+cv.onpointerup=cv.onpointercancel=()=>{const changed=drag&&drag!='head';drag=null;if(changed){save();editor()}};
+const commit=()=>{save();editor()};
+$('#pl').onclick=()=>{const from=head>=c.start&&head<c.end-.05?head:c.start;play([c],from-c.start,true)};
+$('#ps').onclick=()=>play([c],0,true);$('#pp').onclick=stop;
+$('#ss').onclick=()=>{if(head<c.end-.05){c.start=head;commit()}};
+$('#se').onclick=()=>{if(head>c.start+.05){c.end=head;commit()}};
+$('#sp').onclick=()=>{if(head<=c.start+.05||head>=c.end-.05)return alert('Put the marker inside the kept section first.');P.clips.splice(P.clips.indexOf(c)+1,0,{...c,id:uid(),start:head,fi:0});c.end=head;c.fo=0;c.xf=0;commit()};
+$('#rs').onclick=()=>{c.start=0;c.end=dur;commit()};
+document.querySelectorAll('[data-n]').forEach(b=>b.onclick=()=>{head=Math.max(0,Math.min(dur,head+ +b.dataset.n));draw()});
+document.querySelectorAll('[data-k]').forEach(s=>{s.oninput=()=>{c[s.dataset.k]=+s.value;$('#v_'+s.dataset.k).textContent=(+s.value).toFixed(1);draw()};s.onchange=commit});
+$('#curve').onchange=e=>{c.curve=e.target.value;commit()};draw()}
+
+async function exportMp3(){if(!P.clips.length)return alert('Add some audio first.');stop();const btn=$('#exp'),name=P.name;btn.disabled=true;btn.textContent='Mixing…';
+try{await new Promise(r=>setTimeout(r,50));const pcm=mix(P.clips).map(f=>Int16Array.from(f,v=>Math.max(-1,Math.min(1,v))*32767)),enc=new lamejs.Mp3Encoder(2,SR,192),data=[];
+for(let i=0,n=0;i<pcm[0].length;i+=1152){data.push(enc.encodeBuffer(pcm[0].subarray(i,i+1152),pcm[1].subarray(i,i+1152)));if(++n%200==0){btn.textContent=Math.round(i/pcm[0].length*100)+'%';await new Promise(r=>setTimeout(r))}}
+data.push(enc.flush());const file=new File(data,name.replace(/[\\/:*?"<>|]/g,'-')+'.mp3',{type:'audio/mpeg'}),url=URL.createObjectURL(file);
+$('#out').innerHTML=`<audio controls src="${url}" style="width:100%" onplay="stop()"></audio><div class="row"><a class="btn main" href="${url}" download="${esc(file.name)}">Download MP3</a>${navigator.canShare?.({files:[file]})?'<button id="share">Share or save</button>':''}</div>`;
+const s=$('#share');if(s)s.onclick=()=>navigator.share({files:[file]}).catch(()=>{});$('#out').scrollIntoView()}
+catch(e){alert('Export failed. Try a shorter project.')}btn.disabled=false;btn.textContent='Export MP3'}
+
+const req=indexedDB.open('splice',1);
+req.onupgradeneeded=()=>{for(const s of ['projects','files'])req.result.createObjectStore(s,{keyPath:'id'})};
+req.onsuccess=()=>{db=req.result;navigator.storage?.persist?.();home()};
+req.onerror=()=>$('#app').textContent='Storage is blocked. Turn off private browsing and reload.';
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script></body></html>
